@@ -53,6 +53,29 @@ reviewer's call.
 T5 stays open: a whole-system upgrade is its own operation with its own preview and exactly
 the kind of consent an irreversible system change needs, and it is not part of this branch.
 
+## Review
+
+Native ordinary review, lineage `review-52e9f75144a6f7cf`, target `sha256:5e59c519…`, tier
+medium, lenses resilience/readability/reliability (3 reviewer runs plus one refuter run, all
+through the Pi host relay).
+
+Two candidate-caused findings, both deterministic and the same defect seen twice:
+
+| ID | Lens | Severity | Finding |
+| --- | --- | --- | --- |
+| R3-001 | reliability | CRITICAL | `--print-updates` called `print_updates(&registry)` without `args.adapter`, so `--print-updates --adapter pacman` printed every source's reports and exited successfully. |
+| R4-001 | resilience | BLOCKER | The same missing filter also caused unrequested package-manager queries and output outside the requested scope. |
+
+Correction applied in `b786349`: the filter lives in `UpdateSnapshot::only`, so the pending count
+and the verdict speak only for the integrations asked about, plus a CLI regression test.
+67 diff lines against a 200-line budget.
+
+**The correction plan could not be captured.** The `correction_plan_required` slot rejects the
+binding STATUS itself issued (`received 9024c1f…` vs expected `9fd5dc0…`) after three attempts:
+serialized form, object form, and the pre-correction candidate tree. No provider token was
+invented and no slot was replayed. The lineage therefore stays in `correction_required`: it did
+not approve this candidate and it burned nothing. Delivery is not authorized by review.
+
 ## Log
 
 **L1** (petición original, verbatim):
@@ -72,3 +95,8 @@ instalado en esta máquina, por lo que el adaptador flatpak solo puede validarse
 **L4** (decisión de arquitectura): la vista de actualizaciones consulta bajo demanda al abrirse,
 nunca durante el arranque: `flatpak remote-ls` y `checkupdates` tocan la red o la base de datos
 y no deben costar tiempo en cada carga del inventario.
+
+**L5** (review nativa): halló un defecto real — `--print-updates` ignoraba `--adapter`, el mismo
+filtro que `--print-inventory` sí respeta. Corregido y cubierto con test. El plan de corrección
+no se pudo registrar por un desajuste de binding del proveedor; la lineage quedó en
+`correction_required`, sin aprobar y sin quemar autoridad.
