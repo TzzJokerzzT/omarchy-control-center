@@ -5,6 +5,7 @@ mod component;
 mod error;
 mod operation;
 mod reclaim;
+mod update;
 
 pub use adapter::{AdapterAvailability, AdapterStatus, ComponentAdapter};
 pub use component::{
@@ -18,3 +19,7 @@ pub use operation::{
     tail_text,
 };
 pub use reclaim::{Quarantined, ReclaimError, ReclaimTarget, path_size};
+pub use update::{
+    AvailableUpdate, NOT_CHECKED_REASON, UpdateActionability, UpdateReport,
+    parse_version_transitions, transitions_or_reason,
+};

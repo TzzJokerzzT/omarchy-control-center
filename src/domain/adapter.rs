@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AdapterError, Component, ComponentCapability, DetailField, OperationKind, OperationOutcome,
-    OperationPlan, OperationRequest,
+    AdapterError, Component, ComponentCapability, DetailField, NOT_CHECKED_REASON, OperationKind,
+    OperationOutcome, OperationPlan, OperationRequest, UpdateReport,
 };
 
 /// Whether an integration can actually be used on this machine.
@@ -91,4 +91,13 @@ pub trait ComponentAdapter: Send + Sync {
 
     /// Execute exactly the commands in `plan`. Never re-derives arguments.
     fn execute(&self, plan: &OperationPlan) -> Result<OperationOutcome, AdapterError>;
+
+    /// Which of this adapter's components have a newer version waiting.
+    ///
+    /// The default says why it cannot answer instead of returning an empty report,
+    /// because "nothing pending" and "never asked" must not look alike. Implement
+    /// it only where the ecosystem has a read-only way to ask.
+    fn available_updates(&self) -> Result<UpdateReport, AdapterError> {
+        Ok(UpdateReport::not_checked(self.id(), NOT_CHECKED_REASON))
+    }
 }

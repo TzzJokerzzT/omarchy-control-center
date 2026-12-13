@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::domain::{
-    AdapterError, AdapterStatus, Component, ComponentAdapter, ComponentId, DetailField,
-    OperationKind,
+    AdapterAvailability, AdapterError, AdapterStatus, Component, ComponentAdapter, ComponentId,
+    DetailField, OperationKind, UpdateReport,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -64,6 +64,35 @@ pub struct InventorySnapshot {
 impl InventorySnapshot {
     pub fn failure_count(&self) -> usize {
         self.failures.len() + self.duplicates.len()
+    }
+}
+
+/// What every integration could see about pending updates, plus the reason each one
+/// that could not answer gave.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateSnapshot {
+    pub reports: Vec<UpdateReport>,
+    pub failures: Vec<AdapterFailure>,
+}
+
+impl UpdateSnapshot {
+    /// How many components have a newer version waiting.
+    pub fn pending(&self) -> usize {
+        self.reports.iter().map(|report| report.updates.len()).sum()
+    }
+
+    /// How many sources answered without leaving anything unasked.
+    pub fn conclusive(&self) -> usize {
+        self.reports
+            .iter()
+            .filter(|report| report.is_conclusive())
+            .count()
+    }
+
+    /// `true` when nothing is pending and every source answered, so the view can
+    /// honestly call the machine up to date.
+    pub fn is_up_to_date(&self) -> bool {
+        self.failures.is_empty() && self.pending() == 0 && self.conclusive() == self.reports.len()
     }
 }
 
@@ -146,6 +175,56 @@ impl AdapterRegistry {
         snapshot
     }
 
+    /// Asks every integration which of its components have a newer version waiting.
+    ///
+    /// An integration that cannot be used still contributes its reason, and an
+    /// integration that never checks says so, so neither can be mistaken for an
+    /// up-to-date one. A failing or panicking check is recorded as a failure of
+    /// this stage instead of ending the run.
+    pub fn available_updates(&self) -> UpdateSnapshot {
+        let mut snapshot = UpdateSnapshot::default();
+
+        for adapter in &self.adapters {
+            let id = adapter.id();
+            let Some(status) = guarded_status_opt(adapter.as_ref()) else {
+                snapshot.failures.push(AdapterFailure {
+                    adapter: id.to_string(),
+                    stage: "updates",
+                    message: "adapter panicked while reporting its status".to_string(),
+                });
+                continue;
+            };
+            if let AdapterAvailability::Unavailable { reason } = &status.availability {
+                snapshot
+                    .reports
+                    .push(UpdateReport::not_checked(id, reason.clone()));
+                continue;
+            }
+
+            match catch_unwind(AssertUnwindSafe(|| adapter.available_updates())) {
+                Ok(Ok(mut report)) => {
+                    // The report is attributed to the adapter that answered, whatever
+                    // it put in the field: the provenance shown to the human is the
+                    // one the registry resolved, never a self-declared one.
+                    report.adapter = id.to_string();
+                    snapshot.reports.push(report);
+                }
+                Ok(Err(error)) => snapshot.failures.push(AdapterFailure {
+                    adapter: id.to_string(),
+                    stage: "updates",
+                    message: error.to_string(),
+                }),
+                Err(_) => snapshot.failures.push(AdapterFailure {
+                    adapter: id.to_string(),
+                    stage: "updates",
+                    message: "adapter panicked while checking for updates".to_string(),
+                }),
+            }
+        }
+
+        snapshot
+    }
+
     /// Re-reads one component from its source. `None` means it disappeared, which
     /// must cancel a pending operation instead of proceeding.
     pub fn reload(&self, id: &ComponentId) -> Result<Option<Component>, AdapterError> {
@@ -221,9 +300,9 @@ fn guarded_status_opt(adapter: &dyn ComponentAdapter) -> Option<AdapterStatus> {
 mod tests {
     use super::*;
     use crate::domain::{
-        AdapterAvailability, ComponentCapability, ComponentCategory, ComponentSource,
-        ComponentStatus, DetectionConfidence, DetectionMethod, OperationOutcome, OperationPlan,
-        OperationRequest, PacmanOrigin,
+        AdapterAvailability, AvailableUpdate, ComponentCapability, ComponentCategory,
+        ComponentSource, ComponentStatus, DetectionConfidence, DetectionMethod, NOT_CHECKED_REASON,
+        OperationOutcome, OperationPlan, OperationRequest, PacmanOrigin, UpdateActionability,
     };
 
     struct Fake {
@@ -232,6 +311,18 @@ mod tests {
         behaviour: Behaviour,
         claims_remove: bool,
         owns_foreign: bool,
+        updates: UpdateBehaviour,
+    }
+
+    enum UpdateBehaviour {
+        /// The default: a source that has no way to answer.
+        NotChecked,
+        /// A source that answered with one pending update.
+        One,
+        Fails,
+        Panics,
+        /// A report that names another adapter as its source.
+        Misattributed,
     }
 
     enum Behaviour {
@@ -253,7 +344,13 @@ mod tests {
                 behaviour: Behaviour::Empty,
                 claims_remove: true,
                 owns_foreign: false,
+                updates: UpdateBehaviour::NotChecked,
             }
+        }
+
+        fn updates(mut self, updates: UpdateBehaviour) -> Self {
+            self.updates = updates;
+            self
         }
 
         fn behaviour(mut self, behaviour: Behaviour) -> Self {
@@ -360,6 +457,33 @@ mod tests {
 
         fn execute(&self, _plan: &OperationPlan) -> Result<OperationOutcome, AdapterError> {
             Err(AdapterError::unsupported(self.id, "execute"))
+        }
+
+        fn available_updates(&self) -> Result<UpdateReport, AdapterError> {
+            match self.updates {
+                UpdateBehaviour::NotChecked => {
+                    Ok(UpdateReport::not_checked(self.id, NOT_CHECKED_REASON))
+                }
+                UpdateBehaviour::One => {
+                    let mut report = UpdateReport::new(self.id);
+                    report.updates.push(AvailableUpdate {
+                        component: ComponentId::new("pacman", "btop"),
+                        name: "btop".to_string(),
+                        installed_version: Some("1.4.0-1".to_string()),
+                        available_version: Some("1.5.0-1".to_string()),
+                        actionability: UpdateActionability::SystemWide {
+                            provider: "pacman".to_string(),
+                        },
+                        detected_by: "checkupdates".to_string(),
+                    });
+                    Ok(report)
+                }
+                UpdateBehaviour::Fails => Err(AdapterError::Other("boom".to_string())),
+                UpdateBehaviour::Panics => panic!("update check exploded"),
+                UpdateBehaviour::Misattributed => {
+                    Ok(UpdateReport::not_checked("someone-else", "invented"))
+                }
+            }
         }
     }
 
@@ -477,6 +601,7 @@ mod tests {
                 behaviour: Behaviour::Empty,
                 claims_remove: true,
                 owns_foreign: true,
+                updates: UpdateBehaviour::NotChecked,
             },
         ]);
         let foreign = sample("pacman", "some-aur-pkg");
@@ -512,5 +637,82 @@ mod tests {
             .err()
             .expect("no provider");
         assert!(matches!(error, ProviderError::NoProvider { .. }));
+    }
+
+    #[test]
+    fn a_source_that_does_not_check_updates_never_reads_as_up_to_date() {
+        let snapshot = registry(vec![Fake::new("cargo")]).available_updates();
+
+        assert_eq!(snapshot.pending(), 0);
+        assert!(
+            !snapshot.is_up_to_date(),
+            "nothing was asked, nothing was found"
+        );
+        assert_eq!(snapshot.reports.len(), 1);
+        assert_eq!(snapshot.reports[0].adapter, "cargo");
+        assert_eq!(
+            snapshot.reports[0].undetermined,
+            vec![NOT_CHECKED_REASON.to_string()]
+        );
+    }
+
+    #[test]
+    fn an_unavailable_integration_contributes_its_own_reason() {
+        let snapshot = registry(vec![
+            Fake::new("flatpak").unavailable("flatpak was not found"),
+        ])
+        .available_updates();
+
+        assert!(snapshot.failures.is_empty(), "unavailable is not a failure");
+        assert_eq!(snapshot.reports.len(), 1);
+        assert_eq!(
+            snapshot.reports[0].undetermined,
+            vec!["flatpak was not found".to_string()]
+        );
+        assert!(
+            !snapshot.is_up_to_date(),
+            "a missing integration cannot make the machine look current"
+        );
+    }
+
+    #[test]
+    fn a_failing_check_is_a_failure_of_this_stage_and_not_a_crash() {
+        let snapshot = registry(vec![
+            Fake::new("broken").updates(UpdateBehaviour::Fails),
+            Fake::new("explosive").updates(UpdateBehaviour::Panics),
+            Fake::new("pacman").updates(UpdateBehaviour::One),
+        ])
+        .available_updates();
+
+        assert_eq!(snapshot.failures.len(), 2);
+        assert!(
+            snapshot
+                .failures
+                .iter()
+                .all(|failure| failure.stage == "updates")
+        );
+        assert!(
+            snapshot.failures[1].message.contains("panicked"),
+            "a panic is contained, never propagated: {:?}",
+            snapshot.failures[1]
+        );
+        assert_eq!(snapshot.pending(), 1, "the working source still answers");
+    }
+
+    #[test]
+    fn a_report_is_attributed_to_the_adapter_that_answered() {
+        let registry = registry(vec![
+            Fake::new("pacman").updates(UpdateBehaviour::Misattributed),
+        ]);
+        let snapshot = registry.available_updates();
+
+        assert_eq!(
+            snapshot.reports[0].adapter, "pacman",
+            "provenance is what the registry resolved, not what the adapter declared"
+        );
+        assert_eq!(
+            snapshot.reports[0].undetermined,
+            vec!["invented".to_string()]
+        );
     }
 }
