@@ -22,13 +22,19 @@ use std::time::Duration;
 use crate::adapters::pacman::parse::parse_qi;
 use crate::domain::{AdapterAvailability, Component};
 use crate::domain::{
-    AdapterError, AdapterStatus, ComponentAdapter, ComponentCapability, ComponentSource,
-    DetailField, OperationKind, OperationOutcome, OperationPlan, OperationRequest, PacmanOrigin,
+    AdapterError, AdapterStatus, AvailableUpdate, ComponentAdapter, ComponentCapability,
+    ComponentId, ComponentSource, DetailField, OperationKind, OperationOutcome, OperationPlan,
+    OperationRequest, PacmanOrigin, UpdateActionability, UpdateReport, transitions_or_reason,
 };
 use crate::infrastructure::process::{CommandOutput, CommandRunner, CommandSpec, ProcessError};
 use crate::infrastructure::validate::validate_pacman_name;
 
 const ADAPTER_ID: &str = "aur";
+
+/// Foreign packages are inventoried by the pacman adapter (`-Qm`) and their
+/// removal is routed here, so a foreign update names the identity the inventory
+/// already established instead of inventing a second one for the same package.
+const FOREIGN_OWNER: &str = "pacman";
 
 /// Preference order. The first helper that resolves in `PATH` wins; a second
 /// helper is never used as an implicit fallback, because the user chose neither.
@@ -60,6 +66,8 @@ const COMMANDS: &[&str] = &[
     "paru -Ql <package>",
     "yay -R <package>",
     "paru -R <package>",
+    "yay -Qua",
+    "paru -Qua",
 ];
 
 const INSTALLED_TIMEOUT: Duration = Duration::from_secs(30);
@@ -261,6 +269,52 @@ impl ComponentAdapter for AurAdapter {
             return None;
         }
         self.enrich_fields(&component.id.native_id)
+    }
+
+    /// `-Qua` asks the helper for foreign packages with a newer version. Nothing
+    /// is installed or built: the helper only compares what is installed with what
+    /// the AUR publishes, and the answer is reported as whole-system because a
+    /// partial upgrade is not something Arch supports.
+    fn available_updates(&self) -> Result<UpdateReport, AdapterError> {
+        let mut report = UpdateReport::new(ADAPTER_ID);
+
+        let Some(helper) = self.helper() else {
+            report.cannot_determine(
+                "neither yay nor paru was found in the executable search path: foreign packages cannot be compared with the AUR",
+            );
+            return Ok(report);
+        };
+        let command = format!("{} -Qua", helper.program);
+
+        let output = self.run(&helper, &["-Qua"], &command)?;
+        let transitions =
+            match transitions_or_reason(&output.stdout, &output.stderr, output.exit_code, &command)
+            {
+                Ok(transitions) => transitions,
+                Err(reason) => {
+                    report.cannot_determine(reason);
+                    return Ok(report);
+                }
+            };
+
+        for transition in transitions {
+            report.updates.push(AvailableUpdate {
+                component: ComponentId::new(FOREIGN_OWNER, transition.name.clone()),
+                name: transition.name,
+                installed_version: Some(transition.from),
+                available_version: Some(transition.to),
+                actionability: UpdateActionability::SystemWide {
+                    provider: ADAPTER_ID.to_string(),
+                },
+                detected_by: command.clone(),
+            });
+        }
+
+        report.notes.push(
+            "foreign packages live outside the pacman sync databases; a whole-system upgrade through the helper is what applies them".to_string(),
+        );
+
+        Ok(report)
     }
 
     /// This adapter claims removal only for foreign packages, and only when a
@@ -470,6 +524,7 @@ mod tests {
     use crate::infrastructure::test_support::FakeRunner;
 
     const SI: &str = include_str!("../../../tests/fixtures/aur/si.txt");
+    const QUA: &str = include_str!("../../../tests/fixtures/aur/qua.txt");
 
     fn adapter(runner: FakeRunner) -> AurAdapter {
         AurAdapter::new(Arc::new(runner))
@@ -826,5 +881,45 @@ mod tests {
             },
             "btop"
         )));
+    }
+
+    #[test]
+    fn the_helper_reports_foreign_updates_as_whole_system() {
+        let runner = helper_runner().on("yay -Qua", QUA);
+        let report = adapter(runner).available_updates().expect("updates");
+
+        assert!(report.is_conclusive(), "{:?}", report.undetermined);
+        assert_eq!(report.updates.len(), 2);
+
+        let first = &report.updates[0];
+        assert_eq!(
+            first.component.to_string(),
+            "pacman:cleecode-bin",
+            "a foreign package keeps the identity the inventory already gave it"
+        );
+        assert_eq!(first.installed_version.as_deref(), Some("0.30.2-1"));
+        assert_eq!(first.available_version.as_deref(), Some("0.30.3-1"));
+        assert_eq!(
+            first.actionability,
+            UpdateActionability::SystemWide {
+                provider: "aur".to_string()
+            },
+            "Arch does not support partial upgrades"
+        );
+        assert_eq!(first.detected_by, "yay -Qua");
+    }
+
+    #[test]
+    fn a_helper_that_failed_becomes_a_reason_instead_of_an_empty_list() {
+        let runner =
+            helper_runner().on_exit("yay -Qua", 1, "", "error: failed to init transaction");
+        let report = adapter(runner).available_updates().expect("updates");
+
+        assert!(report.updates.is_empty());
+        assert!(
+            !report.is_conclusive(),
+            "a failed query never reads as up to date"
+        );
+        assert!(report.undetermined[0].contains("failed to init transaction"));
     }
 }

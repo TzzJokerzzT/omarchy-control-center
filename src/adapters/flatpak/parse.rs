@@ -99,8 +99,65 @@ pub fn parse_scope(value: &str) -> Option<InstallScope> {
     }
 }
 
-/// Converts a flatpak size (`250.4 MB`, `1.2 GB`) into bytes.
-///
+/// One row of `flatpak remote-ls --updates`, already validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteUpdate {
+    /// The ref flatpak would update.
+    pub reference: String,
+    /// The application id flatpak prints for this ref.
+    pub application: String,
+    /// The version the remote publishes, when it publishes one.
+    pub available_version: Option<String>,
+}
+
+/// Outcome of one `flatpak remote-ls --updates` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedUpdate {
+    Row(RemoteUpdate),
+    Skipped { line: String, reason: String },
+}
+
+/// Parses the columns requested as `ref,application,version,installation`. A row
+/// without a ref and an application is skipped: a half-read row would invent an
+/// identity, and an update nobody can attribute is worse than one not shown.
+/// The installation column is accepted and ignored here because identity is the
+/// ref alone, exactly as in `flatpak list`.
+pub fn parse_remote_updates(text: &str) -> Vec<ParsedUpdate> {
+    let mut updates = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let columns: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if columns.len() < 3 {
+            updates.push(ParsedUpdate::Skipped {
+                line: line.to_string(),
+                reason: format!(
+                    "expected at least 3 tab-separated columns, found {}",
+                    columns.len()
+                ),
+            });
+            continue;
+        }
+        let reference = columns[0];
+        let application = columns[1];
+        if reference.is_empty() || application.is_empty() {
+            updates.push(ParsedUpdate::Skipped {
+                line: line.to_string(),
+                reason: "empty ref or application column".to_string(),
+            });
+            continue;
+        }
+        updates.push(ParsedUpdate::Row(RemoteUpdate {
+            reference: reference.to_string(),
+            application: application.to_string(),
+            available_version: Some(columns[2].to_string()).filter(|value| !value.is_empty()),
+        }));
+    }
+    updates
+}
+
+/// Converts a flatpak size (`250.4 MB`, `1.2 GB`) into bytes.///
 /// flatpak prints decimal units, not the binary ones pacman uses, so this parser
 /// keeps its own table instead of reusing pacman's.
 pub fn parse_size(text: &str) -> Option<u64> {
@@ -276,6 +333,30 @@ mod tests {
         assert_eq!(info.get("Installed Size"), Some("250.4 MB"));
         assert_eq!(info.get("Subject"), Some("Web browser"));
         assert_eq!(info.get("Nonexistent"), None);
+    }
+
+    #[test]
+    fn parses_remote_updates_and_skips_a_row_without_an_identity() {
+        let rows = parse_remote_updates(
+            "app/org.mozilla.firefox/x86_64/stable\torg.mozilla.firefox\t130.0\tsystem\n\
+             \torg.example.Broken\t1.0\tsystem\n\
+             app/org.gnome.Calculator/x86_64/stable\torg.gnome.Calculator\t\tuser\n",
+        );
+        assert_eq!(rows.len(), 3);
+        assert!(
+            matches!(rows[1], ParsedUpdate::Skipped { .. }),
+            "a row with no ref could not be attributed to anything"
+        );
+        match &rows[2] {
+            ParsedUpdate::Row(row) => {
+                assert_eq!(row.application, "org.gnome.Calculator");
+                assert_eq!(
+                    row.available_version, None,
+                    "an empty version column is absent information, not a version"
+                );
+            }
+            other => panic!("expected a row, got {other:?}"),
+        }
     }
 
     #[test]

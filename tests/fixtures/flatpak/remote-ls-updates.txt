@@ -1,0 +1,2 @@
+app/org.mozilla.firefox/x86_64/stable	org.mozilla.firefox	130.0	system
+app/org.gnome.Calculator/x86_64/stable	org.gnome.Calculator	46.1	user
