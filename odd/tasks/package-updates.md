@@ -100,6 +100,26 @@ Verified against the host: `--print-updates --adapter pacman` reports pacman alo
 and consults nothing else; `--adapter nope` exits 1 with `no integration with the id 'nope' is
 registered` and prints nothing.
 
+### Third lineage, after the second correction
+
+`review-daa67e88eb99cbe7` reviewed the tree with both corrections. Three findings, all handled in
+`3147324`:
+
+| ID | Lens | Severity | Finding |
+| --- | --- | --- | --- |
+| R3-001 | reliability | CRITICAL | The three print modes each end the run, so `--print-inventory --print-updates` honoured only the inventory and hid the updates request, and `--print-updates --print-plan` hid the plan. The collision predates this branch. |
+| R4-002 | resilience | CRITICAL | The same defect from the resilience side. |
+| R4-001 | resilience | CRITICAL | The flatpak adapter warned about and dropped unreadable rows without counting them, so a listing whose rows all failed yielded an empty `updates` beside an empty `undetermined` — which reads as "up to date" from an unusable answer. |
+
+Fix: a clap-level conflict covering every print-mode pair, and unreadable rows now keep the
+report inconclusive and say how many there were. 53 diff lines; 309 + 7 tests green.
+
+**The correction-plan rejection reproduced a third time**, on a third lineage, with the tree
+untouched and a never-attempted slot (`received 514149a…` vs expected `fc0ce22…`). Three
+independent reproductions settle it: the slot rejects its own issued binding, so no lineage on
+this provider build can record a correction and none can reach approval. The review loop stops
+here rather than spending more model runs against a gate that cannot close.
+
 ## Log
 
 **L1** (petición original, verbatim):
