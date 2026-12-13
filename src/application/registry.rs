@@ -94,6 +94,28 @@ impl UpdateSnapshot {
     pub fn is_up_to_date(&self) -> bool {
         self.failures.is_empty() && self.pending() == 0 && self.conclusive() == self.reports.len()
     }
+
+    /// The same answer restricted to one integration.
+    ///
+    /// An export filtered by one adapter must not report another source's pending
+    /// count, and it must not borrow another source's verdict either: the filtered
+    /// answer then speaks only for the integrations that were asked about.
+    pub fn only(&self, adapter: &str) -> Self {
+        Self {
+            reports: self
+                .reports
+                .iter()
+                .filter(|report| report.adapter == adapter)
+                .cloned()
+                .collect(),
+            failures: self
+                .failures
+                .iter()
+                .filter(|failure| failure.adapter == adapter)
+                .cloned()
+                .collect(),
+        }
+    }
 }
 
 pub struct AdapterRegistry {

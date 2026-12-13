@@ -143,7 +143,7 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
         return print_inventory(&registry, args.adapter.as_deref()).map(|()| ExitCode::SUCCESS);
     }
     if args.print_updates {
-        return print_updates(&registry).map(|()| ExitCode::SUCCESS);
+        return print_updates(&registry, args.adapter.as_deref()).map(|()| ExitCode::SUCCESS);
     }
     if let Some(target) = &args.print_plan {
         return print_plan(
@@ -274,8 +274,10 @@ fn print_plan(
 }
 
 /// Headless pending-updates export. It answers with what each integration could see *and*
-/// what it could not, so an empty report list is never read as "up to date".
-fn print_updates(registry: &AdapterRegistry) -> anyhow::Result<()> {
+/// what it could not, so an empty report list is never read as "up to date". `only_adapter`
+/// restricts the answer the way `--print-inventory` does: an export that claims a scope must
+/// not query, count or report outside it.
+fn print_updates(registry: &AdapterRegistry, only_adapter: Option<&str>) -> anyhow::Result<()> {
     #[derive(serde::Serialize)]
     struct Export<'a> {
         pending: usize,
@@ -284,7 +286,10 @@ fn print_updates(registry: &AdapterRegistry) -> anyhow::Result<()> {
         failures: Vec<&'a crate::application::AdapterFailure>,
     }
 
-    let snapshot = registry.available_updates();
+    let snapshot = match only_adapter {
+        Some(adapter) => registry.available_updates().only(adapter),
+        None => registry.available_updates(),
+    };
     let export = Export {
         pending: snapshot.pending(),
         up_to_date: snapshot.is_up_to_date(),

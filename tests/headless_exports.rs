@@ -104,3 +104,35 @@ fn read_only_refuses_to_build_a_plan() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("read-only"), "unexpected stderr: {stderr}");
 }
+
+#[test]
+fn print_updates_honours_the_adapter_filter_it_advertises() {
+    let output = binary()
+        .args(["--print-updates", "--adapter", "cargo"])
+        .output()
+        .expect("run");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+
+    let reports = json["reports"].as_array().expect("reports array");
+    assert!(!reports.is_empty(), "cargo is always registered");
+    for report in reports {
+        assert_eq!(
+            report["adapter"].as_str(),
+            Some("cargo"),
+            "a filtered export must not report another source"
+        );
+    }
+    assert_eq!(
+        json["pending"], 0,
+        "another source's pending count may not leak into a filtered answer"
+    );
+    assert_eq!(
+        json["up_to_date"], false,
+        "cargo never checks for updates, so a filtered answer cannot call it current"
+    );
+}
