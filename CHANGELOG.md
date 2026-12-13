@@ -4,6 +4,19 @@ Every notable change, grouped by kind. This project follows [Semantic
 Versioning](https://semver.org/): the version lives in `Cargo.toml`, the tag is `vX.Y.Z`,
 and the rules for bumping it are in [`docs/versioning.md`](docs/versioning.md).
 
+## [Unreleased]
+
+### Added
+
+- **Pending updates are reported, not guessed**: `U` opens a view that asks every
+  integration what has a newer version — `checkupdates` with `pacman -Qu` as the fallback
+  for pacman, `<helper> -Qua` for the AUR, `flatpak remote-ls --updates` for flatpak — and
+  `--print-updates` prints the same answer as JSON. A source that cannot answer appears
+  under `NOT DETERMINED` with its own reason instead of being left out, so an empty list
+  only ever means "asked and nothing pending", and "up to date" is printed only when every
+  source answered. pacman and AUR rows are labelled `whole system`: Arch does not support
+  partial upgrades, so applying them is the separate operation that is still pending.
+
 ## [0.4.0] — privileged removal and the pull-request gate
 
 ### Added

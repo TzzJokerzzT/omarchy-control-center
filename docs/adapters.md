@@ -26,13 +26,27 @@ against an allowlist before it becomes an argument.
 
 **Capabilities:** inspect; remove for packages from a synced repository.
 
+**Pending updates (read-only, `U` or `--print-updates`):**
+
+| Command | Why |
+| --- | --- |
+| `checkupdates` | the pending list, computed against a temporary copy of the sync databases, so the installed ones are never touched |
+| `pacman -Qu` | the fallback when `checkupdates` (pacman-contrib) is not installed: the same question asked of the **local** sync database, which may be older than the mirrors |
+
+What stays unknown: with `pacman -Qu` the answer can be stale, and the adapter says so in
+its own words instead of returning an empty list it did not obtain; a `checkupdates`
+status other than `0` (pending) or `2` (nothing pending) becomes a reason, not a silent
+zero. Every row is `whole system` — see below.
+
 **Removal plan:** `pacman -R <name>`. Never `-Rns`, `-Rdd`, `-Rsc` or any cascade. If
 anything requires the package the plan is **blocked** and the dependents are listed.
 
 **Deliberate limits:**
 
-* No update. Arch does not support partial upgrades, so a per-package update would be
-  misleading; a full `-Syu` is a different operation with different consent.
+* No per-package update. Arch does not support partial upgrades, so a per-package update
+  would be misleading; a read-only report of what is pending exists (`U`,
+  `--print-updates`), while applying it is a whole-system `-Syu` — a different operation
+  with different consent, and not in this version.
 * The repository stays `No disponible` until `pacman -Si` is asked, rather than being
   guessed from the package name.
 * No orphan batch deletion. Orphans are labelled, never removed automatically.
@@ -52,6 +66,13 @@ anything requires the package the plan is **blocked** and the dependents are lis
 | `yay -R <package>` | removal of a foreign package, delegated to the helper |
 
 **Capabilities:** inspect; remove for foreign packages, and only when a helper exists.
+
+**Pending updates (read-only, `U` or `--print-updates`):** `<helper> -Qua`
+(`yay -Qua` / `paru -Qua`) lists the foreign packages whose AUR record is newer. What
+stays unknown: without a helper there is nothing to compare against, so the adapter
+reports that reason rather than an empty list, and the listing is only as current as the
+helper's own AUR metadata. The rows are `whole system`: the helper upgrades the system,
+not one foreign package.
 
 **It deliberately lists no components.** AUR packages are foreign *pacman-owned*
 components: pacman lists them, pacman owns their identity, and this adapter only
@@ -79,6 +100,7 @@ contributes nothing to the details view instead of breaking it.
 | `flatpak list --app --columns=ref,application,version,origin,installation,size` | installed applications |
 | `flatpak list --runtime --columns=…` | installed runtimes |
 | `flatpak info <ref>` | details of one reference |
+| `flatpak remote-ls --updates --columns=ref,application,version,installation` | pending updates, read from the remote summary |
 | `flatpak uninstall --user\|--system --noninteractive --no-related <ref>` | removal |
 | `flatpak update --user\|--system --noninteractive <ref>` | update of one reference |
 
@@ -92,6 +114,14 @@ prerequisite.
 
 **Scope is read, never guessed.** `--user` or `--system` comes from the component's own
 `installation` column. A row whose scope cannot be named is skipped, not assumed.
+
+**Pending updates are the one thing applied per component.** `flatpak remote-ls
+--updates` answers with the references the remote has a newer build for, and only those
+rows are `per component`. What stays unknown: the listing comes from the remote summary,
+so flatpak may refresh that metadata first (it reads, and installs nothing), a non-zero
+exit becomes a reason instead of an empty list, and the **installed** version is not taken
+from this listing — it is the inventory's fact, so that column may read `No disponible`
+while the available version is known.
 
 **Removal is scope-explicit and non-recursive:** `--no-related` so shared runtimes are
 never dragged along, and `--noninteractive` because the confirmation already happened in
