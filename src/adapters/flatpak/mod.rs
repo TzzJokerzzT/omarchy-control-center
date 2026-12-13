@@ -378,10 +378,16 @@ impl ComponentAdapter for FlatpakAdapter {
         let mut installations: std::collections::BTreeMap<String, Vec<&'static str>> =
             std::collections::BTreeMap::new();
 
+        // A row that could not be read is not an answer. If enough rows are dropped the
+        // report stays inconclusive, so a column layout flatpak changed cannot make an
+        // empty list read as "nothing pending".
+        let mut unreadable = 0usize;
+
         for row in parse_remote_updates(&output.stdout) {
             match row {
                 ParsedUpdate::Row(row) => {
                     if let Err(reason) = validate_flatpak_ref(&row.reference) {
+                        unreadable += 1;
                         tracing::warn!(
                             reference = %row.reference,
                             %reason,
@@ -413,9 +419,16 @@ impl ComponentAdapter for FlatpakAdapter {
                     });
                 }
                 ParsedUpdate::Skipped { line, reason } => {
+                    unreadable += 1;
                     tracing::warn!(%reason, line = %line, "skipping a flatpak update row")
                 }
             }
+        }
+
+        if unreadable > 0 {
+            report.cannot_determine(format!(
+                "{unreadable} row(s) of `flatpak remote-ls --updates` could not be read, so this answer is incomplete"
+            ));
         }
 
         let ambiguous: Vec<String> = installations
@@ -1110,6 +1123,21 @@ mod tests {
             }
         );
         assert_eq!(firefox.detected_by, REMOTE_UPDATES);
+    }
+
+    #[test]
+    fn a_row_that_could_not_be_read_cannot_make_an_empty_answer_look_current() {
+        let listing = "this is not a ref\torg.example.App\t130.0\tsystem\n";
+        let runner = complete_runner().on(REMOTE_UPDATES, listing);
+        let report = adapter(runner).available_updates().expect("updates");
+
+        assert!(report.updates.is_empty());
+        assert!(
+            !report.is_conclusive(),
+            "a row that could not be read must keep the answer open: {:?}",
+            report.undetermined
+        );
+        assert!(report.undetermined[0].contains("could not be read"));
     }
 
     #[test]

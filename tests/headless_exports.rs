@@ -154,3 +154,21 @@ fn print_updates_refuses_an_adapter_it_does_not_have() {
         "an unanswerable scope must not print an up-to-date answer"
     );
 }
+
+#[test]
+fn conflicting_print_modes_are_refused_instead_of_silently_dropping_one() {
+    let output = binary()
+        .args(["--print-inventory", "--print-updates"])
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "neither export may print when the request is ambiguous"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot be used with"),
+        "unexpected stderr: {stderr}"
+    );
+}
