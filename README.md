@@ -64,6 +64,39 @@ On the machine this was developed on that is 2666 components, 0 failures and 0 d
 identities, including 3 Neovim plugins reported as `missing` because the lock file lists
 them and no directory exists.
 
+### Pending updates
+
+`U` asks every integration what has a newer version, and shows both what answered and
+what could not. The check runs when you open the view, never while the program starts: it
+shells out to the package managers and may read the network.
+
+| Source | What answers the question | Applied from here with |
+| --- | --- | --- |
+| pacman | `checkupdates`, from `pacman-contrib`, against a temporary copy of the sync databases; `pacman -Qu` against the local sync database when that tool is missing | nothing per package — see below |
+| AUR / foreign | `<helper> -Qua` (`yay` or `paru`) | nothing per package |
+| flatpak | `flatpak remote-ls --updates` | `flatpak update --user\|--system --noninteractive <ref>` |
+
+**pacman and AUR are whole-system only.** Arch does not support partial upgrades, so a
+per-package update would describe a command that does not exist. Those rows read `whole
+system` and name the provider; a whole-system upgrade is a separate operation with its
+own preview and its own consent, and it is not in this version yet.
+
+**A source that could not answer is reported, never omitted.** An empty list only ever
+means "asked and nothing pending". When `checkupdates` is missing, the pacman row says
+that the answer comes from the local sync database and may be older than the mirrors;
+when a helper or flatpak is not installed, the reason appears under `NOT DETERMINED` in
+the same words the adapter gave. The words "up to date" appear only when every source
+answered and nothing was pending.
+
+`--print-updates` is the same answer without a terminal:
+
+```sh
+omarchy-control-center --print-updates
+```
+
+It prints `pending`, `up_to_date`, one entry per source in `reports` (with the exact
+`detected_by` command behind it) and one entry per integration that broke in `failures`.
+
 ## Install
 
 One command, no root, nothing outside your home:
@@ -183,6 +216,9 @@ Headless, no terminal needed (useful over ssh and for scripted inspection):
 # the whole inventory as JSON
 omarchy-control-center --print-inventory
 
+# what has a newer version, and what could not be asked
+omarchy-control-center --print-updates
+
 # what a removal would run, exactly, without running it
 omarchy-control-center --print-plan btop
 omarchy-control-center --print-plan some-aur-package
@@ -198,6 +234,7 @@ terminal.
 | `--read-only` | explore, with no destructive action exposed at all |
 | `--print-inventory` | the whole inventory as JSON, then exit |
 | `--print-inventory --adapter ID` | restrict that export to one adapter (see [`docs/adapters.md`](docs/adapters.md) for the ids) |
+| `--print-updates` | what each integration reports about pending updates — `pending`, `up_to_date`, every report and every failure — as JSON, then exit. Read-only |
 | `--print-plan ID` | the plan a removal would run — exact argv, affected, blocking, unknown — and exit. Never runs it |
 | `--print-plan ID --kind KIND` | plan an `update` or a `reclaim` (quarantine) instead of a `remove` |
 | `--check-update` | is there a newer release? One line; reads the network only |
@@ -218,6 +255,7 @@ terminal.
 | `/` | search by name, identifier, description or source (`Enter` keeps, `Esc` clears) |
 | `d` | preview a removal (only when the adapter supports it) |
 | `u` | preview an update (flatpak only — see limitations) |
+| `U` | pending updates: what has a newer version, and which manager applies it |
 | `H` | operation history |
 | `C` | cleanup: leftovers that can be moved into quarantine |
 | `V` | quarantine: restore what was moved, or purge it for good |

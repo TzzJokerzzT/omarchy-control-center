@@ -8,7 +8,7 @@ promise: each line names its blocker, because an item without one is just a wish
 | Item | Why it is not done | What it needs |
 | --- | --- | --- |
 | Enable / disable Omarchy plugins from the interface | The state is already read (`enabled`, `active`, `canDisable`); only the action is missing | `OperationKind::Enable`/`Disable`, plans for `omarchy plugin enable/disable`, and the same confirmation path |
-| Pacman updates | Arch does not support partial upgrades, so a per-package update would be a lie | A whole-system upgrade as its own operation, with its own consent and its own preview |
+| Pacman updates | The read-only report is done (`U`, `--print-updates`: `checkupdates` with `pacman -Qu` as the fallback, and `<helper> -Qua` for the AUR). Applying them is still not: Arch does not support partial upgrades, so a per-package update would be a lie | A whole-system upgrade as its own operation, with its own consent and its own preview |
 | Flatpak present-path verification | No flatpak is installed on the machine this was built on | A host with flatpak, or a container, to run the tested fixtures against the real tool |
 | Review queue for AUR/pacman orphans | Removing dependencies in batch is exactly what the specification forbids | A read-only review screen with sizes and dependents, then per-package removal through the manager |
 | systemd actions (stop / disable / remove) | Three different actions with three different consequences | Three distinct operations, each with its own plan; "remove" additionally needs unit-file ownership |

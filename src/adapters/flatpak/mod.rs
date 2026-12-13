@@ -11,9 +11,12 @@
 //!   reports.
 //! * `flatpak list --runtime --columns=...` — installed runtimes, same shape.
 //! * `flatpak info <ref>` — the detail block of one component.
+//! * `flatpak remote-ls --updates` — only the refs flatpak itself considers
+//!   outdated. It may refresh flatpak's remote summary to answer, which is a
+//!   metadata read and never touches an installed component.
 //!
-//! This adapter never installs, updates or removes anything yet: its only
-//! capability is inspection.
+//! Removal and per-component update are offered for the refs flatpak owns; nothing
+//! is ever installed.
 
 pub mod parse;
 
@@ -22,15 +25,18 @@ use std::time::Duration;
 
 use crate::domain::InstallScope;
 use crate::domain::{
-    AdapterAvailability, AdapterError, AdapterStatus, Component, ComponentAdapter,
+    AdapterAvailability, AdapterError, AdapterStatus, AvailableUpdate, Component, ComponentAdapter,
     ComponentCapability, ComponentCategory, ComponentId, ComponentSource, ComponentStatus,
     DetailField, DetectionConfidence, DetectionMethod, OperationKind, OperationOutcome,
-    OperationPlan, OperationRequest,
+    OperationPlan, OperationRequest, UpdateActionability, UpdateReport,
 };
 use crate::infrastructure::process::{CommandOutput, CommandRunner, CommandSpec, ProcessError};
 use crate::infrastructure::validate::validate_flatpak_ref;
 
-use self::parse::{Info, ParsedRow, parse_info, parse_list, parse_scope, parse_size};
+use self::parse::{
+    Info, ParsedRow, ParsedUpdate, parse_info, parse_list, parse_remote_updates, parse_scope,
+    parse_size,
+};
 
 const ADAPTER_ID: &str = "flatpak";
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -41,6 +47,14 @@ const LIST_APP: &str =
 const LIST_RUNTIME: &str =
     "flatpak list --runtime --columns=ref,application,version,origin,installation,size";
 
+/// `remote-ls --updates` reports only the refs flatpak itself considers outdated.
+/// The installation column is requested so two scopes holding the same ref stay
+/// distinguishable, exactly as the inventory does.
+const UPDATE_COLUMNS: &str = "ref,application,version,installation";
+const REMOTE_UPDATES: &str =
+    "flatpak remote-ls --updates --columns=ref,application,version,installation";
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
+
 const COMMANDS: &[&str] = &[
     "flatpak --version",
     LIST_APP,
@@ -48,6 +62,7 @@ const COMMANDS: &[&str] = &[
     "flatpak info <ref>",
     "flatpak uninstall --user|--system --noninteractive --no-related <ref>",
     "flatpak update --user|--system --noninteractive <ref>",
+    REMOTE_UPDATES,
 ];
 
 pub struct FlatpakAdapter {
@@ -60,7 +75,16 @@ impl FlatpakAdapter {
     }
 
     fn run(&self, args: Vec<String>, context: &str) -> Result<CommandOutput, AdapterError> {
-        let spec = CommandSpec::capture("flatpak", args).with_timeout(LIST_TIMEOUT);
+        self.run_in(args, context, LIST_TIMEOUT)
+    }
+
+    fn run_in(
+        &self,
+        args: Vec<String>,
+        context: &str,
+        timeout: Duration,
+    ) -> Result<CommandOutput, AdapterError> {
+        let spec = CommandSpec::capture("flatpak", args).with_timeout(timeout);
 
         self.runner.run(&spec).map_err(|error| match error {
             ProcessError::NotFound { .. } => AdapterError::ToolUnavailable {
@@ -327,6 +351,105 @@ impl ComponentAdapter for FlatpakAdapter {
 
     /// Flatpak owns its own store, so it is the only adapter allowed to remove or
     /// update a flatpak component. It never touches the pacman database.
+    /// `remote-ls --updates` is the only read-only way flatpak answers this
+    /// question: it compares what is installed with what each remote publishes.
+    /// Every ref it returns is one this adapter can update, so the actionability is
+    /// per component rather than whole system.
+    fn available_updates(&self) -> Result<UpdateReport, AdapterError> {
+        let mut report = UpdateReport::new(ADAPTER_ID);
+
+        let args = vec![
+            "remote-ls".to_string(),
+            "--updates".to_string(),
+            format!("--columns={UPDATE_COLUMNS}"),
+        ];
+        let output = self.run_in(args, "flatpak remote-ls --updates", UPDATE_TIMEOUT)?;
+        if !output.success() {
+            report.cannot_determine(format!(
+                "flatpak remote-ls --updates exited with {:?}: {}",
+                output.exit_code,
+                output.stderr.trim()
+            ));
+            return Ok(report);
+        }
+
+        // The same ref installed twice is one identity in this program, so the two rows
+        // must not silently collapse into one fact: the scopes are named instead.
+        let mut installations: std::collections::BTreeMap<String, Vec<&'static str>> =
+            std::collections::BTreeMap::new();
+
+        // A row that could not be read is not an answer. If enough rows are dropped the
+        // report stays inconclusive, so a column layout flatpak changed cannot make an
+        // empty list read as "nothing pending".
+        let mut unreadable = 0usize;
+
+        for row in parse_remote_updates(&output.stdout) {
+            match row {
+                ParsedUpdate::Row(row) => {
+                    if let Err(reason) = validate_flatpak_ref(&row.reference) {
+                        unreadable += 1;
+                        tracing::warn!(
+                            reference = %row.reference,
+                            %reason,
+                            "skipping a flatpak update row whose ref is not one"
+                        );
+                        continue;
+                    }
+                    if let Some(scope) = row.scope {
+                        let label = match scope {
+                            InstallScope::User => "user",
+                            InstallScope::System => "system",
+                        };
+                        installations
+                            .entry(row.reference.clone())
+                            .or_default()
+                            .push(label);
+                    }
+                    report.updates.push(AvailableUpdate {
+                        component: ComponentId::new(ADAPTER_ID, row.reference),
+                        name: row.application,
+                        // The installed version is the inventory's fact, not this
+                        // listing's: filling it from here would duplicate it.
+                        installed_version: None,
+                        available_version: row.available_version,
+                        actionability: UpdateActionability::PerComponent {
+                            provider: ADAPTER_ID.to_string(),
+                        },
+                        detected_by: REMOTE_UPDATES.to_string(),
+                    });
+                }
+                ParsedUpdate::Skipped { line, reason } => {
+                    unreadable += 1;
+                    tracing::warn!(%reason, line = %line, "skipping a flatpak update row")
+                }
+            }
+        }
+
+        if unreadable > 0 {
+            report.cannot_determine(format!(
+                "{unreadable} row(s) of `flatpak remote-ls --updates` could not be read, so this answer is incomplete"
+            ));
+        }
+
+        let ambiguous: Vec<String> = installations
+            .iter()
+            .filter(|(_, scopes)| scopes.len() > 1)
+            .map(|(reference, scopes)| format!("{reference} ({})", scopes.join(" and ")))
+            .collect();
+        if !ambiguous.is_empty() {
+            report.notes.push(format!(
+                "installed in more than one scope, so a row here cannot say which installation it means: {}",
+                ambiguous.join(", ")
+            ));
+        }
+
+        report.notes.push(
+            "flatpak may refresh its remote summary to answer this, which reads metadata and installs nothing".to_string(),
+        );
+
+        Ok(report)
+    }
+
     fn supports(&self, component: &Component, kind: OperationKind) -> bool {
         matches!(kind, OperationKind::Remove | OperationKind::Update)
             && matches!(component.source, ComponentSource::Flatpak { .. })
@@ -581,6 +704,7 @@ mod tests {
     const RUNTIMES: &str = include_str!("../../../tests/fixtures/flatpak/list-runtimes.txt");
     const INFO: &str = include_str!("../../../tests/fixtures/flatpak/info.txt");
     const FIREFOX_REF: &str = "app/org.mozilla.firefox/x86_64/stable";
+    const UPDATES: &str = include_str!("../../../tests/fixtures/flatpak/remote-ls-updates.txt");
 
     fn adapter(runner: FakeRunner) -> FlatpakAdapter {
         FlatpakAdapter::new(Arc::new(runner))
@@ -973,6 +1097,79 @@ mod tests {
             extra: Vec::new(),
         }
     }
+    #[test]
+    fn remote_ls_updates_reports_only_what_flatpak_can_update() {
+        let runner = complete_runner().on(REMOTE_UPDATES, UPDATES);
+        let report = adapter(runner).available_updates().expect("updates");
+
+        assert!(report.is_conclusive(), "{:?}", report.undetermined);
+        assert_eq!(report.updates.len(), 2);
+
+        let firefox = &report.updates[0];
+        assert_eq!(
+            firefox.component.to_string(),
+            format!("flatpak:{FIREFOX_REF}")
+        );
+        assert_eq!(firefox.name, "org.mozilla.firefox");
+        assert_eq!(firefox.available_version.as_deref(), Some("130.0"));
+        assert_eq!(
+            firefox.installed_version, None,
+            "the installed version is the inventory's fact, not a second guess"
+        );
+        assert_eq!(
+            firefox.actionability,
+            UpdateActionability::PerComponent {
+                provider: "flatpak".to_string()
+            }
+        );
+        assert_eq!(firefox.detected_by, REMOTE_UPDATES);
+    }
+
+    #[test]
+    fn a_row_that_could_not_be_read_cannot_make_an_empty_answer_look_current() {
+        let listing = "this is not a ref\torg.example.App\t130.0\tsystem\n";
+        let runner = complete_runner().on(REMOTE_UPDATES, listing);
+        let report = adapter(runner).available_updates().expect("updates");
+
+        assert!(report.updates.is_empty());
+        assert!(
+            !report.is_conclusive(),
+            "a row that could not be read must keep the answer open: {:?}",
+            report.undetermined
+        );
+        assert!(report.undetermined[0].contains("could not be read"));
+    }
+
+    #[test]
+    fn a_ref_installed_in_two_scopes_is_reported_as_one_ambiguous_fact() {
+        let listing = "app/org.mozilla.firefox/x86_64/stable\torg.mozilla.firefox\t130.0\tsystem\n\
+                       app/org.mozilla.firefox/x86_64/stable\torg.mozilla.firefox\t130.0\tuser\n";
+        let runner = complete_runner().on(REMOTE_UPDATES, listing);
+        let report = adapter(runner).available_updates().expect("updates");
+
+        assert_eq!(report.updates.len(), 2, "both rows are still reported");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("more than one scope")
+                    && note.contains("system")
+                    && note.contains("user")),
+            "the ambiguity has to be named, not collapsed: {:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn a_remote_listing_that_failed_is_reported_as_undetermined() {
+        let runner = complete_runner().on_exit(REMOTE_UPDATES, 1, "", "error: no such ref");
+        let report = adapter(runner).available_updates().expect("updates");
+
+        assert!(report.updates.is_empty());
+        assert!(!report.is_conclusive());
+        assert!(report.undetermined[0].contains("no such ref"));
+    }
+
     #[test]
     fn reads_the_scope_and_size_helpers_it_depends_on() {
         assert_eq!(parse_scope("user"), Some(InstallScope::User));

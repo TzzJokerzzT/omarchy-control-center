@@ -41,6 +41,7 @@ pub enum Screen {
     History,
     Themes,
     Adapters,
+    Updates,
     Help,
 }
 
@@ -119,6 +120,14 @@ pub struct UiState {
     pub cleanup_index: usize,
     pub quarantine: Vec<Quarantined>,
     pub quarantine_index: usize,
+    /// Pending updates once a source has answered. `None` means "not asked yet",
+    /// which is why the view can never claim the machine is up to date before the
+    /// check has actually run.
+    pub updates: Option<crate::application::UpdateSnapshot>,
+    pub updates_loading: bool,
+    /// A check the loop must run off the draw path.
+    pub updates_requested: bool,
+    pub updates_index: usize,
     pub pending_cleanup: Option<PendingCleanup>,
     pub cleanup_input: String,
     /// Bytes per leftover, measured when the view opens. The draw loop never walks the
@@ -180,6 +189,10 @@ impl UiState {
             cleanup_index: 0,
             quarantine: Vec::new(),
             quarantine_index: 0,
+            updates: None,
+            updates_loading: false,
+            updates_requested: false,
+            updates_index: 0,
             pending_cleanup: None,
             cleanup_input: String::new(),
             reclaim_sizes: std::collections::BTreeMap::new(),
@@ -267,6 +280,37 @@ impl UiState {
         self.visible().get(self.selected).copied()
     }
 
+    /// The pending updates in display order: the adapter that reported it, then the
+    /// update itself. Empty until a source has answered, which is why the view can
+    /// never read "no rows" as "nothing pending".
+    pub fn update_rows(&self) -> Vec<(String, crate::domain::AvailableUpdate)> {
+        let Some(snapshot) = &self.updates else {
+            return Vec::new();
+        };
+        snapshot
+            .reports
+            .iter()
+            .flat_map(|report| {
+                report
+                    .updates
+                    .iter()
+                    .map(move |update| (report.adapter.clone(), update.clone()))
+            })
+            .collect()
+    }
+
+    pub fn update_row_count(&self) -> usize {
+        self.updates
+            .as_ref()
+            .map(crate::application::UpdateSnapshot::pending)
+            .unwrap_or(0)
+    }
+
+    /// The highlighted row, with the adapter that reported it.
+    fn selected_update(&self) -> Option<(String, crate::domain::AvailableUpdate)> {
+        self.update_rows().get(self.updates_index).cloned()
+    }
+
     fn apply(&mut self, message: Message) {
         match message {
             Message::Loaded(snapshot) => {
@@ -280,6 +324,15 @@ impl UiState {
                 }
             }
             Message::UpdateAvailable(hint) => self.update_hint = Some(hint),
+            Message::Updates(snapshot) => {
+                self.updates_loading = false;
+                self.updates = Some(*snapshot);
+                if self.update_row_count() > 0 {
+                    self.updates_index = self.updates_index.min(self.update_row_count() - 1);
+                } else {
+                    self.updates_index = 0;
+                }
+            }
             Message::Enriched { id, fields } => {
                 self.enrichment = Some((id, fields));
             }
@@ -690,6 +743,69 @@ impl UiState {
         }
     }
 
+    /// Opens the pending-updates view and asks every integration in the background. The
+    /// previous answer stays on screen while the new one is computed, and the check never
+    /// runs at startup: `checkupdates` and `flatpak remote-ls` cost real time.
+    fn open_updates(&mut self) {
+        self.updates_loading = true;
+        self.updates_requested = true;
+        self.updates_index = 0;
+        self.open(Screen::Updates);
+    }
+
+    /// Acts on the highlighted pending update, with the manager that reported it. What
+    /// no manager here can apply is named as such instead of being offered and failing.
+    fn open_selected_update(&mut self, actions: &Actions<'_>) {
+        let Some((adapter, update)) = self.selected_update() else {
+            self.status_line = "no pending update is selected".to_string();
+            return;
+        };
+        match update.actionability.clone() {
+            crate::domain::UpdateActionability::PerComponent { provider } => {
+                // The same ref installed for the user and for the system is one identity
+                // in the inventory, which kept only the first. Acting on the row without
+                // saying so would update an installation nobody chose.
+                if self
+                    .snapshot
+                    .duplicates
+                    .iter()
+                    .any(|duplicate| duplicate.id == update.component)
+                {
+                    self.status_line = format!(
+                        "{} is installed in more than one place and the inventory kept only one of them: refusing to guess which one to update",
+                        update.name
+                    );
+                    return;
+                }
+                let Some(component) = self
+                    .snapshot
+                    .components
+                    .iter()
+                    .find(|component| component.id == update.component)
+                    .cloned()
+                else {
+                    self.status_line = format!(
+                        "{provider} reports {} as pending, but it is not in the inventory: there is nothing to plan against",
+                        update.name
+                    );
+                    return;
+                };
+                self.request_for(&component, OperationKind::Update, actions);
+            }
+            crate::domain::UpdateActionability::SystemWide { provider } => {
+                self.status_line = format!(
+                    "{provider} has no per-package update: Arch does not support partial upgrades, and a whole-system upgrade is not implemented yet"
+                );
+            }
+            crate::domain::UpdateActionability::Informational => {
+                self.status_line = format!(
+                    "{adapter} reports {} as newer, but no integration here applies it",
+                    update.name
+                );
+            }
+        }
+    }
+
     /// Builds the preview for the selected component. A refusal is shown, never
     /// silently ignored: the human must know why an action is not offered.
     fn request_operation(&mut self, kind: OperationKind, actions: &Actions<'_>) {
@@ -697,6 +813,12 @@ impl UiState {
             self.status_line = "select a component first".to_string();
             return;
         };
+        self.request_for(&component, kind, actions);
+    }
+
+    /// The one path that gates a capability, builds the preview and opens it, so an
+    /// action started from the updates view is exactly the action started from the list.
+    fn request_for(&mut self, component: &Component, kind: OperationKind, actions: &Actions<'_>) {
         if !component.supports(match kind {
             OperationKind::Remove => crate::domain::ComponentCapability::Remove,
             OperationKind::Update => crate::domain::ComponentCapability::Update,
@@ -710,7 +832,7 @@ impl UiState {
             return;
         }
 
-        match operations::prepare(actions.registry, &component, kind, self.read_only) {
+        match operations::prepare(actions.registry, component, kind, self.read_only) {
             Ok(pending) => {
                 if pending.is_blocked() {
                     self.status_line = format!("blocked: {}", pending.plan.blocking.join("; "));
@@ -904,13 +1026,14 @@ impl UiState {
                     self.request_operation(OperationKind::Remove, actions);
                 }
             }
-            KeyCode::Char('u') | KeyCode::Char('U') => {
+            KeyCode::Char('u') => {
                 if self.screen == Screen::Inventory {
                     self.request_operation(OperationKind::Update, actions);
                 }
             }
             KeyCode::Char('i') => self.screen = Screen::Inventory,
             KeyCode::Char('a') => self.open(Screen::Adapters),
+            KeyCode::Char('U') if self.screen != Screen::Updates => self.open_updates(),
             KeyCode::Char('C') => {
                 if self.screen != Screen::Cleanup {
                     self.cleanup_selected.clear();
@@ -983,6 +1106,7 @@ impl UiState {
                     self.status_line = "select a leftover with space first".to_string();
                 }
                 Screen::Themes => self.confirm_theme(),
+                Screen::Updates => self.open_selected_update(actions),
                 Screen::Result | Screen::Details | Screen::History | Screen::Quarantine => {
                     self.back();
                 }
@@ -995,6 +1119,9 @@ impl UiState {
                 }
                 (Screen::Quarantine, _) => {
                     self.quarantine_index = self.quarantine_index.saturating_sub(1);
+                }
+                (Screen::Updates, _) => {
+                    self.updates_index = self.updates_index.saturating_sub(1);
                 }
                 (Screen::Inventory, Focus::Sidebar) => self.move_sidebar(-1),
                 (Screen::Inventory, Focus::List) => self.move_selection(-1),
@@ -1013,6 +1140,11 @@ impl UiState {
                 (Screen::Quarantine, _) => {
                     if self.quarantine_index + 1 < self.quarantine.len() {
                         self.quarantine_index += 1;
+                    }
+                }
+                (Screen::Updates, _) => {
+                    if self.updates_index + 1 < self.update_row_count() {
+                        self.updates_index += 1;
                     }
                 }
                 (Screen::Inventory, Focus::Sidebar) => self.move_sidebar(1),
@@ -1040,6 +1172,7 @@ impl UiState {
 enum Message {
     Loaded(Box<InventorySnapshot>),
     UpdateAvailable(String),
+    Updates(Box<crate::application::UpdateSnapshot>),
     Enriched {
         id: ComponentId,
         fields: Vec<DetailField>,
@@ -1144,6 +1277,16 @@ fn spawn_loader(registry: Arc<AdapterRegistry>, sender: mpsc::Sender<Message>) {
     });
 }
 
+/// The pending-updates check, off the draw path: it shells out to the package managers
+/// and may read the network, so it never runs on the interface thread. It is started only
+/// when the view asks for it (the `U` key), never while the program starts.
+fn spawn_updates_check(registry: Arc<AdapterRegistry>, sender: mpsc::Sender<Message>) {
+    std::thread::spawn(move || {
+        let snapshot = registry.available_updates();
+        let _ = sender.send(Message::Updates(Box::new(snapshot)));
+    });
+}
+
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     state: &mut UiState,
@@ -1174,6 +1317,12 @@ fn event_loop(
             state.reload_requested = false;
             state.loading = true;
             spawn_loader(Arc::clone(registry), sender.clone());
+        }
+
+        if state.updates_requested {
+            state.updates_requested = false;
+            state.updates_loading = true;
+            spawn_updates_check(Arc::clone(registry), sender.clone());
         }
 
         if state.needs_full_redraw {

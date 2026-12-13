@@ -11,9 +11,15 @@
 //! * `pacman -Qdtq` — orphaned dependencies, used only as a status label.
 //! * `pacman -Si <package>` — the repository of an official package, read lazily
 //!   when a detail view needs it because `pacman -Qi` does not report it.
+//! * `checkupdates` — pending official updates. It syncs a throwaway database, so
+//!   it answers what an upgrade would install without touching `/var/lib/pacman`.
+//! * `pacman -Qu` — the same question against the local sync database, used only
+//!   when `checkupdates` is not installed, and it always leaves the answer
+//!   inconclusive because that database may be older than the mirrors.
 //!
-//! This adapter never removes or updates anything yet: its only capability is
-//! inspection.
+//! No per-package update is offered: Arch does not support partial upgrades, so an
+//! update that ran `pacman -S <one package>` would describe something that must not
+//! be done. Pending updates are reported as whole-system only.
 
 pub mod parse;
 
@@ -22,10 +28,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::domain::{
-    AdapterError, AdapterStatus, Component, ComponentAdapter, ComponentCapability,
+    AdapterError, AdapterStatus, AvailableUpdate, Component, ComponentAdapter, ComponentCapability,
     ComponentCategory, ComponentId, ComponentSource, ComponentStatus, DetailField,
     DetectionConfidence, DetectionMethod, OperationKind, OperationOutcome, OperationPlan,
-    OperationRequest, PacmanOrigin,
+    OperationRequest, PacmanOrigin, UpdateActionability, UpdateReport, transitions_or_reason,
 };
 use crate::infrastructure::process::{CommandOutput, CommandRunner, CommandSpec, ProcessError};
 use crate::infrastructure::validate::validate_pacman_name;
@@ -42,6 +48,8 @@ const COMMANDS: &[&str] = &[
     "pacman -Qm",
     "pacman -Qdtq",
     "pacman -Si <package>",
+    "checkupdates",
+    "pacman -Qu",
 ];
 
 pub struct PacmanAdapter {
@@ -54,15 +62,23 @@ impl PacmanAdapter {
     }
 
     fn run(&self, args: &[&str], context: &str) -> Result<CommandOutput, AdapterError> {
-        let spec = CommandSpec::capture(
-            "pacman",
-            args.iter().map(|arg| (*arg).to_string()).collect(),
-        )
-        .with_timeout(BULK_TIMEOUT);
+        self.capture("pacman", args, context)
+    }
+
+    /// One read-only invocation of `program`, keeping every argument separate.
+    fn capture(
+        &self,
+        program: &str,
+        args: &[&str],
+        context: &str,
+    ) -> Result<CommandOutput, AdapterError> {
+        let spec =
+            CommandSpec::capture(program, args.iter().map(|arg| (*arg).to_string()).collect())
+                .with_timeout(BULK_TIMEOUT);
 
         self.runner.run(&spec).map_err(|error| match error {
             ProcessError::NotFound { .. } => AdapterError::ToolUnavailable {
-                tool: "pacman".to_string(),
+                tool: program.to_string(),
                 reason: "not found in the executable search path".to_string(),
             },
             other => AdapterError::command(context, spec.display(), other.to_string()),
@@ -330,6 +346,77 @@ impl ComponentAdapter for PacmanAdapter {
         Ok(Some(component))
     }
 
+    /// `checkupdates` is the honest source: it compares installed packages with a
+    /// throwaway database it syncs itself, so it answers what an upgrade would
+    /// install without touching `/var/lib/pacman`. `pacman -Qu` reads the local
+    /// sync database, which can be older than the mirrors, so it is used only when
+    /// `checkupdates` is missing and it always leaves the answer inconclusive.
+    fn available_updates(&self) -> Result<UpdateReport, AdapterError> {
+        let mut report = UpdateReport::new(ADAPTER_ID);
+
+        let (output, detected_by, fresh) = match self.capture("checkupdates", &[], "checkupdates") {
+            Ok(output) => (output, "checkupdates", true),
+            Err(AdapterError::ToolUnavailable { .. }) => {
+                (self.run(&["-Qu"], "pacman -Qu")?, "pacman -Qu", false)
+            }
+            Err(error) => return Err(error),
+        };
+
+        if !fresh {
+            report.cannot_determine(
+                "checkupdates (pacman-contrib) is not installed, so this comes from pacman's local sync database, which may be older than the mirrors: pending updates can be missing from this list",
+            );
+        }
+
+        let transitions = if fresh {
+            // 0 means "here is what is pending"; 2 is checkupdates' way of saying
+            // that nothing is, not an error worth reporting.
+            match output.exit_code {
+                Some(0) => crate::domain::parse_version_transitions(&output.stdout),
+                Some(2) => Vec::new(),
+                other => {
+                    report.cannot_determine(format!(
+                        "checkupdates exited with {other:?}: {}",
+                        output.stderr.trim()
+                    ));
+                    return Ok(report);
+                }
+            }
+        } else {
+            match transitions_or_reason(
+                &output.stdout,
+                &output.stderr,
+                output.exit_code,
+                "pacman -Qu",
+            ) {
+                Ok(transitions) => transitions,
+                Err(reason) => {
+                    report.cannot_determine(reason);
+                    return Ok(report);
+                }
+            }
+        };
+
+        for transition in transitions {
+            report.updates.push(AvailableUpdate {
+                component: ComponentId::new(ADAPTER_ID, transition.name.clone()),
+                name: transition.name,
+                installed_version: Some(transition.from),
+                available_version: Some(transition.to),
+                actionability: UpdateActionability::SystemWide {
+                    provider: ADAPTER_ID.to_string(),
+                },
+                detected_by: detected_by.to_string(),
+            });
+        }
+
+        report.notes.push(
+            "Arch does not support partial upgrades: these are applied by a whole-system upgrade, never one package at a time".to_string(),
+        );
+
+        Ok(report)
+    }
+
     /// Pacman owns removal for packages that come from a synced repository.
     /// Foreign packages are removed through their AUR helper, which is a different
     /// database owner; updates are not offered here because Arch does not support
@@ -582,6 +669,7 @@ mod tests {
     const QM: &str = include_str!("../../../tests/fixtures/pacman/qm.txt");
     const QDTQ: &str = include_str!("../../../tests/fixtures/pacman/qdtq.txt");
     const SI: &str = include_str!("../../../tests/fixtures/pacman/si.txt");
+    const CHECKUPDATES: &str = include_str!("../../../tests/fixtures/pacman/checkupdates.txt");
 
     fn adapter(runner: FakeRunner) -> PacmanAdapter {
         PacmanAdapter::new(Arc::new(runner))
@@ -848,6 +936,73 @@ mod tests {
             }
         );
         assert_eq!(component.source.label(), "pacman / official");
+    }
+
+    #[test]
+    fn checkupdates_reports_official_updates_as_whole_system_only() {
+        let runner = FakeRunner::new().on("checkupdates", CHECKUPDATES);
+        let report = adapter(runner).available_updates().expect("updates");
+
+        assert!(report.is_conclusive(), "{:?}", report.undetermined);
+        assert_eq!(report.updates.len(), 3);
+
+        let first = &report.updates[0];
+        assert_eq!(first.component.to_string(), "pacman:aether");
+        assert_eq!(first.installed_version.as_deref(), Some("4.33.0-1"));
+        assert_eq!(first.available_version.as_deref(), Some("5.0.0-1"));
+        assert_eq!(
+            first.actionability,
+            UpdateActionability::SystemWide {
+                provider: "pacman".to_string()
+            },
+            "a per-package update would misdescribe what Arch allows"
+        );
+        assert_eq!(first.detected_by, "checkupdates");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("partial upgrades"))
+        );
+    }
+
+    #[test]
+    fn a_query_that_found_nothing_is_an_answer_and_a_broken_one_is_a_reason() {
+        let none = adapter(FakeRunner::new().on_exit("checkupdates", 2, "", ""))
+            .available_updates()
+            .expect("updates");
+        assert!(none.updates.is_empty());
+        assert!(none.is_conclusive(), "{:?}", none.undetermined);
+
+        let broken = adapter(FakeRunner::new().on_exit(
+            "checkupdates",
+            1,
+            "",
+            "error: failed to update core (unable to lock database)",
+        ))
+        .available_updates()
+        .expect("updates");
+        assert!(broken.updates.is_empty());
+        assert!(
+            !broken.is_conclusive(),
+            "a failed check never reads as up to date"
+        );
+        assert!(broken.undetermined[0].contains("failed to update core"));
+    }
+
+    #[test]
+    fn without_checkupdates_the_local_database_is_used_and_called_stale() {
+        let runner = FakeRunner::new().on("pacman -Qu", "btop 1.4.0-1 -> 1.5.0-1\n");
+        let report = adapter(runner).available_updates().expect("updates");
+
+        assert_eq!(report.updates.len(), 1);
+        assert_eq!(report.updates[0].detected_by, "pacman -Qu");
+        assert_eq!(report.updates[0].component.to_string(), "pacman:btop");
+        assert!(
+            !report.is_conclusive(),
+            "the local sync database may be older than the mirrors"
+        );
+        assert!(report.undetermined[0].contains("checkupdates"));
     }
 }
 

@@ -10,5 +10,5 @@ pub mod search;
 pub use operations::{ConfirmDecision, OperationRecord, decide};
 pub use registry::{
     AdapterFailure, AdapterRegistry, DuplicateIdentity, InventorySnapshot, ProviderError,
-    RegistryError,
+    RegistryError, UpdateSnapshot,
 };

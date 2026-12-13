@@ -32,8 +32,16 @@ pub struct Args {
     pub extra_search_path: Option<PathBuf>,
 
     /// Print the inventory as JSON and exit (headless export, useful over ssh).
-    #[arg(long)]
+    ///
+    /// The three print modes are mutually exclusive: they each end the run, so asking
+    /// for two of them would silently honour whichever is checked first.
+    #[arg(long, conflicts_with_all = ["print_updates", "print_plan"])]
     pub print_inventory: bool,
+
+    /// Print what each integration reports about pending updates, as JSON, and exit.
+    /// Read-only: it asks the package managers what is newer and installs nothing.
+    #[arg(long, conflicts_with = "print_plan")]
+    pub print_updates: bool,
 
     /// Restrict an export to a single adapter id.
     #[arg(long, value_name = "ID")]

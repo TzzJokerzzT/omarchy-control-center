@@ -82,6 +82,7 @@ fn draw_screen(frame: &mut Frame, area: Rect, screen: Screen, state: &UiState) {
         Screen::Result => draw_result(frame, area, state),
         Screen::History => draw_history(frame, area, state),
         Screen::Adapters => draw_adapters(frame, area, state),
+        Screen::Updates => draw_updates(frame, area, state),
         Screen::Help => draw_help(frame, area, p),
         // The two modal screens are drawn on top of a background; if one of them ever
         // reaches this point, show the inventory rather than nothing.
@@ -203,6 +204,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &UiState) {
         (Screen::Quarantine, false) => " [↑↓] browse  [r] restore  [p] purge for good  [Esc] back ",
         (Screen::History, false) => " [↑↓] browse  [Esc] back  [i] inventory ",
         (Screen::Adapters, false) => " [i] inventory  [Esc] back  [?] help  [q] quit ",
+        (Screen::Updates, false) => {
+            " [↑↓] move  [Enter] act on the selected item  [Esc] back  [i] inventory "
+        }
         _ => " [i] inventory  [Esc] back  [?] help  [q] quit ",
     };
 
@@ -1334,6 +1338,212 @@ fn draw_adapters(frame: &mut Frame, area: Rect, state: &UiState) {
     }
 }
 
+fn draw_updates(frame: &mut Frame, area: Rect, state: &UiState) {
+    let p = &state.theme.palette;
+    let rows = state.update_rows();
+
+    let undetermined = update_undetermined_lines(state);
+    let undetermined_height = if undetermined.is_empty() {
+        0
+    } else {
+        (undetermined.len() as u16 + 2).min(area.height.saturating_sub(4))
+    };
+
+    let layout = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(undetermined_height),
+    ])
+    .split(area);
+
+    let title = " UPDATES ";
+    if rows.is_empty() {
+        // An empty table is only good news when every source answered; otherwise the
+        // reason is already on screen below this message.
+        let message = if state.updates_loading {
+            "Asking every integration for pending updates…"
+        } else if state.updates.is_none() {
+            "No check for pending updates has run yet. Press U to ask every integration."
+        } else if state
+            .updates
+            .as_ref()
+            .is_some_and(crate::application::UpdateSnapshot::is_up_to_date)
+        {
+            "Everything is up to date: every source answered and nothing is pending."
+        } else {
+            "No pending update was reported, but not every source answered: see NOT DETERMINED."
+        };
+        frame.render_widget(
+            Paragraph::new(message)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::new().fg(p.muted))
+                        .title(title),
+                )
+                .wrap(Wrap { trim: true }),
+            layout[0],
+        );
+    } else {
+        let row_count = rows.len();
+        let header = Row::new(vec!["COMPONENT", "INSTALLED", "AVAILABLE", "HOW", "SOURCE"])
+            .style(Style::new().fg(p.muted).add_modifier(Modifier::BOLD));
+        let table_rows = rows.iter().map(|(adapter, update)| {
+            Row::new(vec![
+                Cell::from(update.name.clone()),
+                Cell::from(
+                    update
+                        .installed_version
+                        .clone()
+                        .unwrap_or_else(|| UNAVAILABLE.to_string()),
+                ),
+                Cell::from(
+                    update
+                        .available_version
+                        .clone()
+                        .unwrap_or_else(|| UNAVAILABLE.to_string()),
+                ),
+                Cell::from(actionability_cell(p, &update.actionability)),
+                Cell::from(adapter.clone()),
+            ])
+        });
+
+        let table = Table::new(
+            table_rows,
+            [
+                Constraint::Percentage(34),
+                Constraint::Percentage(18),
+                Constraint::Percentage(18),
+                Constraint::Length(16),
+                Constraint::Min(8),
+            ],
+        )
+        .header(header)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::new().fg(p.muted))
+                .title(title),
+        )
+        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+
+        let mut table_state = TableState::default();
+        table_state.select(Some(state.updates_index.min(row_count.saturating_sub(1))));
+        frame.render_stateful_widget(table, layout[0], &mut table_state);
+    }
+
+    frame.render_widget(Paragraph::new(update_summary(state)), layout[1]);
+
+    if !undetermined.is_empty() {
+        frame.render_widget(Clear, layout[2]);
+        frame.render_widget(
+            Paragraph::new(undetermined)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::new().fg(p.warning))
+                        .title(" NOT DETERMINED "),
+                )
+                .wrap(Wrap { trim: true }),
+            layout[2],
+        );
+    }
+}
+
+/// How an update could be applied, coloured so "nothing here does it" is visible without
+/// reading the words.
+fn actionability_cell(
+    palette: &theme::Palette,
+    actionability: &crate::domain::UpdateActionability,
+) -> Span<'static> {
+    let label = actionability.label();
+    match actionability {
+        crate::domain::UpdateActionability::PerComponent { .. } => semantic(palette.success, label),
+        crate::domain::UpdateActionability::SystemWide { .. } => semantic(palette.warning, label),
+        crate::domain::UpdateActionability::Informational => muted(palette, label),
+    }
+}
+
+fn update_summary(state: &UiState) -> Line<'static> {
+    let p = &state.theme.palette;
+    let Some(snapshot) = &state.updates else {
+        return Line::from(vec![
+            muted(p, "no pending-update check has run yet"),
+            muted(p, " · "),
+            Span::styled("press U", Style::new().fg(p.accent)),
+        ]);
+    };
+
+    let answered = snapshot.conclusive();
+    let sources = snapshot.reports.len();
+    let mut spans = vec![
+        Span::styled(
+            format!("{} pending", snapshot.pending()),
+            Style::new().fg(if snapshot.pending() == 0 {
+                p.muted
+            } else {
+                p.warning
+            }),
+        ),
+        muted(p, " · "),
+        Span::styled(
+            format!("{answered} of {sources} sources answered"),
+            Style::new().fg(if answered == sources {
+                p.success
+            } else {
+                p.warning
+            }),
+        ),
+    ];
+    if state.updates_loading {
+        spans.push(muted(p, " · asking every integration…"));
+    }
+    Line::from(spans)
+}
+
+/// Everything the sources could not determine, with the reason each one gave. Sources that
+/// have no way to answer at all share one line instead of repeating the same sentence.
+fn update_undetermined_lines(state: &UiState) -> Vec<Line<'static>> {
+    let p = &state.theme.palette;
+    let mut lines = Vec::new();
+    let mut not_checked: Vec<String> = Vec::new();
+
+    if let Some(snapshot) = &state.updates {
+        for report in &snapshot.reports {
+            if report.undetermined.is_empty() {
+                continue;
+            }
+            if report
+                .undetermined
+                .iter()
+                .all(|reason| reason == crate::domain::NOT_CHECKED_REASON)
+            {
+                not_checked.push(report.adapter.clone());
+                continue;
+            }
+            lines.push(Line::from(vec![
+                semantic(p.warning, format!("{}: ", report.adapter)),
+                Span::raw(report.undetermined.join("; ")),
+            ]));
+        }
+        for failure in &snapshot.failures {
+            lines.push(Line::from(vec![
+                semantic(p.error, format!("{}: ", failure.adapter)),
+                muted(p, format!("{}: ", failure.stage)),
+                Span::raw(failure.message.clone()),
+            ]));
+        }
+    }
+
+    if !not_checked.is_empty() {
+        lines.push(Line::from(vec![
+            muted(p, "not checked: "),
+            Span::raw(not_checked.join(", ")),
+        ]));
+    }
+    lines
+}
+
 fn draw_help(frame: &mut Frame, area: Rect, palette: &theme::Palette) {
     let p = palette;
     let rows = [
@@ -1347,6 +1557,10 @@ fn draw_help(frame: &mut Frame, area: Rect, palette: &theme::Palette) {
         (
             "  d / u",
             "preview a removal or an update for the selected component",
+        ),
+        (
+            "  U",
+            "pending updates: what has a newer version, and who applies it",
         ),
         ("  H", "operation history: what ran, when, and how it ended"),
         ("  t", "themes: preview and apply a colour scheme"),
@@ -2213,6 +2427,74 @@ mod tests {
         let buffer = terminal.backend().buffer();
         // The default theme leaves the terminal alone; this one fills the frame.
         assert_eq!(buffer[(0, 0)].bg, Color::Rgb(0x00, 0x00, 0x00));
+    }
+
+    // ---------- pending updates ----------
+
+    /// A state whose pending-update answer is known, so the screen can be rendered
+    /// without any command running.
+    fn state_with_updates(reports: Vec<crate::domain::UpdateReport>) -> UiState {
+        let mut state = state();
+        state.loading = false;
+        state.screen = Screen::Updates;
+        state.updates = Some(crate::application::UpdateSnapshot {
+            reports,
+            failures: Vec::new(),
+        });
+        state
+    }
+
+    #[test]
+    fn the_updates_screen_separates_what_is_pending_from_what_could_not_be_asked() {
+        let mut pacman = crate::domain::UpdateReport::new("pacman");
+        pacman.updates.push(crate::domain::AvailableUpdate {
+            component: ComponentId::new("pacman", "firefox"),
+            name: "firefox".to_string(),
+            installed_version: Some("145.0-1".to_string()),
+            available_version: Some("146.0-1".to_string()),
+            actionability: crate::domain::UpdateActionability::SystemWide {
+                provider: "pacman".to_string(),
+            },
+            detected_by: "checkupdates".to_string(),
+        });
+        pacman.cannot_determine("the sync database is older than the mirrors");
+        let cargo =
+            crate::domain::UpdateReport::not_checked("cargo", crate::domain::NOT_CHECKED_REASON);
+
+        let mut state = state_with_updates(vec![pacman, cargo]);
+        let screen = render(&state, 110, 30);
+        assert!(screen.contains("UPDATES"), "no updates heading:\n{screen}");
+        assert!(
+            screen.contains("firefox"),
+            "the pending update is not shown:\n{screen}"
+        );
+        assert!(
+            screen.contains("whole system"),
+            "how the update would be applied is not shown:\n{screen}"
+        );
+        assert!(
+            screen.contains("pacman: the sync database is older than the mirrors"),
+            "the reason pacman left something undetermined is missing:\n{screen}"
+        );
+        assert!(
+            screen.contains("not checked: cargo"),
+            "sources that never answered are not collapsed into one line:\n{screen}"
+        );
+        assert!(
+            !screen.to_lowercase().contains("up to date"),
+            "a non-conclusive answer must never claim the machine is up to date:\n{screen}"
+        );
+
+        // The same screen, with an answer that really was conclusive and empty.
+        state.updates = Some(crate::application::UpdateSnapshot {
+            reports: vec![crate::domain::UpdateReport::new("pacman")],
+            failures: Vec::new(),
+        });
+        let screen = render(&state, 110, 30);
+        assert!(
+            screen.to_lowercase().contains("up to date"),
+            "an answered, empty result should say so:\n{screen}"
+        );
     }
 
     #[test]
