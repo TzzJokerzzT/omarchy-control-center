@@ -50,6 +50,33 @@ fn print_inventory_emits_parseable_json_with_an_adapter_for_every_integration() 
 }
 
 #[test]
+fn print_updates_emits_parseable_json_that_never_fakes_an_empty_answer() {
+    let output = binary().arg("--print-updates").output().expect("run");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    let reports = json["reports"].as_array().expect("reports array");
+    json["failures"].as_array().expect("failures array");
+
+    // Every source that answered names itself and states, in its own words, whatever it
+    // could not determine. `pending` is not asserted: it depends on the host.
+    for report in reports {
+        assert!(
+            report["adapter"].is_string(),
+            "a report without an adapter cannot be attributed: {report}"
+        );
+        assert!(
+            report["undetermined"].is_array(),
+            "a report without an undetermined list could be read as a clean answer: {report}"
+        );
+    }
+}
+
+#[test]
 fn printing_a_plan_for_an_unknown_component_fails_without_touching_anything() {
     let output = binary()
         .args(["--print-plan", "occ-package-that-does-not-exist"])

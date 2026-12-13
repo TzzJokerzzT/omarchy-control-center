@@ -142,6 +142,9 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
     if args.print_inventory {
         return print_inventory(&registry, args.adapter.as_deref()).map(|()| ExitCode::SUCCESS);
     }
+    if args.print_updates {
+        return print_updates(&registry).map(|()| ExitCode::SUCCESS);
+    }
     if let Some(target) = &args.print_plan {
         return print_plan(
             &registry,
@@ -268,6 +271,33 @@ fn print_plan(
         }
         Err(error) => Err(anyhow::anyhow!("{error}")),
     }
+}
+
+/// Headless pending-updates export. It answers with what each integration could see *and*
+/// what it could not, so an empty report list is never read as "up to date".
+fn print_updates(registry: &AdapterRegistry) -> anyhow::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Export<'a> {
+        pending: usize,
+        up_to_date: bool,
+        reports: Vec<&'a crate::domain::UpdateReport>,
+        failures: Vec<&'a crate::application::AdapterFailure>,
+    }
+
+    let snapshot = registry.available_updates();
+    let export = Export {
+        pending: snapshot.pending(),
+        up_to_date: snapshot.is_up_to_date(),
+        reports: snapshot.reports.iter().collect(),
+        failures: snapshot.failures.iter().collect(),
+    };
+
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    serde_json::to_writer_pretty(&mut handle, &export)
+        .context("cannot serialize the pending updates")?;
+    handle.write_all(b"\n")?;
+    Ok(())
 }
 
 /// Headless inventory export. Never touches the terminal and never mutates

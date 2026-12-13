@@ -35,6 +35,11 @@ pub struct Args {
     #[arg(long)]
     pub print_inventory: bool,
 
+    /// Print what each integration reports about pending updates, as JSON, and exit.
+    /// Read-only: it asks the package managers what is newer and installs nothing.
+    #[arg(long)]
+    pub print_updates: bool,
+
     /// Restrict an export to a single adapter id.
     #[arg(long, value_name = "ID")]
     pub adapter: Option<String>,
