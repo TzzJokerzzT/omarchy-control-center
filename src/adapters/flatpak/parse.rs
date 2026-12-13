@@ -108,6 +108,9 @@ pub struct RemoteUpdate {
     pub application: String,
     /// The version the remote publishes, when it publishes one.
     pub available_version: Option<String>,
+    /// Where flatpak found this ref installed. `None` when the row did not say, which
+    /// is the ambiguity that must be reported later instead of guessed at.
+    pub scope: Option<InstallScope>,
 }
 
 /// Outcome of one `flatpak remote-ls --updates` line.
@@ -120,8 +123,8 @@ pub enum ParsedUpdate {
 /// Parses the columns requested as `ref,application,version,installation`. A row
 /// without a ref and an application is skipped: a half-read row would invent an
 /// identity, and an update nobody can attribute is worse than one not shown.
-/// The installation column is accepted and ignored here because identity is the
-/// ref alone, exactly as in `flatpak list`.
+/// The installation column is kept rather than dropped, because the same ref can be
+/// installed twice and the two rows must not become one indistinguishable fact.
 pub fn parse_remote_updates(text: &str) -> Vec<ParsedUpdate> {
     let mut updates = Vec::new();
     for line in text.lines() {
@@ -152,6 +155,7 @@ pub fn parse_remote_updates(text: &str) -> Vec<ParsedUpdate> {
             reference: reference.to_string(),
             application: application.to_string(),
             available_version: Some(columns[2].to_string()).filter(|value| !value.is_empty()),
+            scope: columns.get(3).copied().and_then(parse_scope),
         }));
     }
     updates

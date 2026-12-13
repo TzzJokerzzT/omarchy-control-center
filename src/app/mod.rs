@@ -762,6 +762,21 @@ impl UiState {
         };
         match update.actionability.clone() {
             crate::domain::UpdateActionability::PerComponent { provider } => {
+                // The same ref installed for the user and for the system is one identity
+                // in the inventory, which kept only the first. Acting on the row without
+                // saying so would update an installation nobody chose.
+                if self
+                    .snapshot
+                    .duplicates
+                    .iter()
+                    .any(|duplicate| duplicate.id == update.component)
+                {
+                    self.status_line = format!(
+                        "{} is installed in more than one place and the inventory kept only one of them: refusing to guess which one to update",
+                        update.name
+                    );
+                    return;
+                }
                 let Some(component) = self
                     .snapshot
                     .components

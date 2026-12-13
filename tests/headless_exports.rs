@@ -136,3 +136,21 @@ fn print_updates_honours_the_adapter_filter_it_advertises() {
         "cargo never checks for updates, so a filtered answer cannot call it current"
     );
 }
+
+#[test]
+fn print_updates_refuses_an_adapter_it_does_not_have() {
+    let output = binary()
+        .args(["--print-updates", "--adapter", "nope"])
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no integration with the id 'nope'"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "an unanswerable scope must not print an up-to-date answer"
+    );
+}

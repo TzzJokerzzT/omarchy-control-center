@@ -287,7 +287,9 @@ fn print_updates(registry: &AdapterRegistry, only_adapter: Option<&str>) -> anyh
     }
 
     let snapshot = match only_adapter {
-        Some(adapter) => registry.available_updates().only(adapter),
+        Some(adapter) => registry.available_updates_for(adapter).ok_or_else(|| {
+            anyhow::anyhow!("no integration with the id '{adapter}' is registered")
+        })?,
         None => registry.available_updates(),
     };
     let export = Export {

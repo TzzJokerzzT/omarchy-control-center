@@ -94,28 +94,6 @@ impl UpdateSnapshot {
     pub fn is_up_to_date(&self) -> bool {
         self.failures.is_empty() && self.pending() == 0 && self.conclusive() == self.reports.len()
     }
-
-    /// The same answer restricted to one integration.
-    ///
-    /// An export filtered by one adapter must not report another source's pending
-    /// count, and it must not borrow another source's verdict either: the filtered
-    /// answer then speaks only for the integrations that were asked about.
-    pub fn only(&self, adapter: &str) -> Self {
-        Self {
-            reports: self
-                .reports
-                .iter()
-                .filter(|report| report.adapter == adapter)
-                .cloned()
-                .collect(),
-            failures: self
-                .failures
-                .iter()
-                .filter(|failure| failure.adapter == adapter)
-                .cloned()
-                .collect(),
-        }
-    }
 }
 
 pub struct AdapterRegistry {
@@ -204,9 +182,29 @@ impl AdapterRegistry {
     /// up-to-date one. A failing or panicking check is recorded as a failure of
     /// this stage instead of ending the run.
     pub fn available_updates(&self) -> UpdateSnapshot {
+        self.available_updates_filtered(None)
+    }
+
+    /// Asks one integration only.
+    ///
+    /// The restriction has to happen before the query, not after it: filtering the
+    /// output of a full sweep would still run every other integration's commands,
+    /// including the network. `None` means no adapter carries that id, which is a
+    /// request that cannot be answered — never an empty answer that reads as
+    /// "up to date".
+    pub fn available_updates_for(&self, adapter: &str) -> Option<UpdateSnapshot> {
+        self.get(adapter)?;
+        Some(self.available_updates_filtered(Some(adapter)))
+    }
+
+    fn available_updates_filtered(&self, only: Option<&str>) -> UpdateSnapshot {
         let mut snapshot = UpdateSnapshot::default();
 
-        for adapter in &self.adapters {
+        for adapter in self
+            .adapters
+            .iter()
+            .filter(|adapter| only.is_none_or(|wanted| adapter.id() == wanted))
+        {
             let id = adapter.id();
             let Some(status) = guarded_status_opt(adapter.as_ref()) else {
                 snapshot.failures.push(AdapterFailure {
@@ -719,6 +717,30 @@ mod tests {
             snapshot.failures[1]
         );
         assert_eq!(snapshot.pending(), 1, "the working source still answers");
+    }
+
+    #[test]
+    fn a_restricted_query_asks_only_that_adapter() {
+        let registry = registry(vec![
+            Fake::new("pacman").updates(UpdateBehaviour::One),
+            Fake::new("explosive").updates(UpdateBehaviour::Panics),
+        ]);
+
+        let snapshot = registry
+            .available_updates_for("pacman")
+            .expect("pacman is registered");
+        assert!(
+            snapshot.failures.is_empty(),
+            "another adapter was queried: {:?}",
+            snapshot.failures
+        );
+        assert_eq!(snapshot.reports.len(), 1);
+        assert_eq!(snapshot.reports[0].adapter, "pacman");
+
+        assert!(
+            registry.available_updates_for("nope").is_none(),
+            "an unknown id cannot be answered with an empty answer that reads as up to date"
+        );
     }
 
     #[test]

@@ -373,6 +373,11 @@ impl ComponentAdapter for FlatpakAdapter {
             return Ok(report);
         }
 
+        // The same ref installed twice is one identity in this program, so the two rows
+        // must not silently collapse into one fact: the scopes are named instead.
+        let mut installations: std::collections::BTreeMap<String, Vec<&'static str>> =
+            std::collections::BTreeMap::new();
+
         for row in parse_remote_updates(&output.stdout) {
             match row {
                 ParsedUpdate::Row(row) => {
@@ -383,6 +388,16 @@ impl ComponentAdapter for FlatpakAdapter {
                             "skipping a flatpak update row whose ref is not one"
                         );
                         continue;
+                    }
+                    if let Some(scope) = row.scope {
+                        let label = match scope {
+                            InstallScope::User => "user",
+                            InstallScope::System => "system",
+                        };
+                        installations
+                            .entry(row.reference.clone())
+                            .or_default()
+                            .push(label);
                     }
                     report.updates.push(AvailableUpdate {
                         component: ComponentId::new(ADAPTER_ID, row.reference),
@@ -401,6 +416,18 @@ impl ComponentAdapter for FlatpakAdapter {
                     tracing::warn!(%reason, line = %line, "skipping a flatpak update row")
                 }
             }
+        }
+
+        let ambiguous: Vec<String> = installations
+            .iter()
+            .filter(|(_, scopes)| scopes.len() > 1)
+            .map(|(reference, scopes)| format!("{reference} ({})", scopes.join(" and ")))
+            .collect();
+        if !ambiguous.is_empty() {
+            report.notes.push(format!(
+                "installed in more than one scope, so a row here cannot say which installation it means: {}",
+                ambiguous.join(", ")
+            ));
         }
 
         report.notes.push(
@@ -1083,6 +1110,26 @@ mod tests {
             }
         );
         assert_eq!(firefox.detected_by, REMOTE_UPDATES);
+    }
+
+    #[test]
+    fn a_ref_installed_in_two_scopes_is_reported_as_one_ambiguous_fact() {
+        let listing = "app/org.mozilla.firefox/x86_64/stable\torg.mozilla.firefox\t130.0\tsystem\n\
+                       app/org.mozilla.firefox/x86_64/stable\torg.mozilla.firefox\t130.0\tuser\n";
+        let runner = complete_runner().on(REMOTE_UPDATES, listing);
+        let report = adapter(runner).available_updates().expect("updates");
+
+        assert_eq!(report.updates.len(), 2, "both rows are still reported");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("more than one scope")
+                    && note.contains("system")
+                    && note.contains("user")),
+            "the ambiguity has to be named, not collapsed: {:?}",
+            report.notes
+        );
     }
 
     #[test]
