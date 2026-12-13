@@ -120,6 +120,19 @@ independent reproductions settle it: the slot rejects its own issued binding, so
 this provider build can record a correction and none can reach approval. The review loop stops
 here rather than spending more model runs against a gate that cannot close.
 
+## Disposition
+
+The human stopped the review loop here, explicitly, after the third reproduction: no further
+review is started on this branch, and the corrections are neither re-reviewed nor reopened. The
+reason is structural rather than a judgement on the findings — every correction produced a real,
+useful defect, but the provider's correction-plan slot cannot register one, so **no lineage on
+this build can reach approval**. Spending more model runs could not change that outcome.
+
+What this means for delivery, stated plainly: the branch is verified by its own evidence
+(309 + 7 tests, clippy and fmt clean, a real run on the host, and a differential check against
+`e3c6da8`), and it carries **no review approval**. Anyone merging it should know that the review
+gate was unavailable, not passed.
+
 ## Log
 
 **L1** (petición original, verbatim):
