@@ -4,7 +4,7 @@ Every notable change, grouped by kind. This project follows [Semantic
 Versioning](https://semver.org/): the version lives in `Cargo.toml`, the tag is `vX.Y.Z`,
 and the rules for bumping it are in [`docs/versioning.md`](docs/versioning.md).
 
-## [Unreleased]
+## [0.5.0] — pending updates, reported instead of guessed
 
 ### Added
 
@@ -16,6 +16,22 @@ and the rules for bumping it are in [`docs/versioning.md`](docs/versioning.md).
   only ever means "asked and nothing pending", and "up to date" is printed only when every
   source answered. pacman and AUR rows are labelled `whole system`: Arch does not support
   partial upgrades, so applying them is the separate operation that is still pending.
+- `--adapter ID` restricts `--print-updates` the way it already restricted
+  `--print-inventory`, and it restricts the *query*: a scoped export runs that integration's
+  command and no other, so asking about pacman no longer waits on flatpak.
+
+### Changed
+
+- The three print modes are mutually exclusive and say so. Each one ends the run, so
+  `--print-inventory --print-updates` used to print whichever came first and silently drop
+  the other request; it is now refused. This also closes the older
+  `--print-inventory`/`--print-plan` collision, which had the same silent failure.
+- An `--adapter` id that no integration carries is now an error that prints nothing, instead
+  of an empty answer that reads as "nothing pending".
+- A flatpak update row records its installation scope, and the view refuses to act when one
+  ref is installed twice, rather than choosing an installation nobody picked.
+- Rows that could not be read keep the flatpak report inconclusive and say how many there
+  were, so a changed column layout cannot make an unusable answer look current.
 
 ## [0.4.0] — privileged removal and the pull-request gate
 
