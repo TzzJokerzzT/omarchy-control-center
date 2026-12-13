@@ -76,6 +76,30 @@ serialized form, object form, and the pre-correction candidate tree. No provider
 invented and no slot was replayed. The lineage therefore stays in `correction_required`: it did
 not approve this candidate and it burned nothing. Delivery is not authorized by review.
 
+### Second lineage, corrected candidate
+
+`review-7299d09fb3d61858` reviewed the fixed tree. Same 3 lenses plus refuter. Four findings, all
+introduced by the first correction:
+
+| ID | Lens | Severity | Finding |
+| --- | --- | --- | --- |
+| R2-001 | readability | CRITICAL | The restricted export filtered the *output* of a full sweep, so `--print-updates --adapter cargo` still ran every integration's commands and merely discarded the rest. |
+| R3-001 | reliability | CRITICAL | Same defect, plus: an unknown adapter id filtered to an empty snapshot whose verdict was `up_to_date: true`, although nothing had been asked. |
+| R4-001 | resilience | BLOCKER | Same defect, with the cost named: unrelated flatpak network work and its 120-second timeout. |
+| R4-003 | resilience | CRITICAL | The flatpak parser dropped the `installation` column, so one ref installed for user and system became one indistinguishable row and acting on it could update an installation nobody chose. |
+
+Corrected in `ce23642`: the restriction happens before the query, an unknown id is an error, the
+flatpak scope is kept and named, and the screen refuses to act when the inventory recorded that
+identity twice. 160 diff lines against the 200-line budget, 308 + 6 tests green.
+
+**The same correction-plan rejection reproduced** on this lineage and its own request hash
+(`received 2d5f17f…` vs expected `3fb2e51…`). Two independent lineages failing identically
+establish a provider defect in that slot, not a caller mistake; no further attempt was made.
+
+Verified against the host: `--print-updates --adapter pacman` reports pacman alone (7 pending)
+and consults nothing else; `--adapter nope` exits 1 with `no integration with the id 'nope' is
+registered` and prints nothing.
+
 ## Log
 
 **L1** (petición original, verbatim):
